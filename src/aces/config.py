@@ -96,7 +96,11 @@ class PlainPredicateConfig:
             col("code").is_in([["foo", "bar"]])
         """
         criteria = []
-        if isinstance(self.code, dict):
+        # Handle code: null
+        if self.code is None:
+            pass
+
+        elif isinstance(self.code, dict):
             if len(self.code) > 1:
                 raise ValueError(
                     "Only one of 'regex' or 'any' can be specified in the code field! "
