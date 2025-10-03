@@ -125,7 +125,7 @@ class PlainPredicateConfig:
                     f"Got: {self.code}. "
                     "Expected one of 'regex', 'any'."
                 )
-        else:
+        elif self.code is not None:
             criteria.append(pl.col("code") == self.code)
 
         if self.value_min is not None:

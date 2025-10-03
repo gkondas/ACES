@@ -7,7 +7,7 @@ import polars as pl
 from omegaconf import DictConfig
 from polars.exceptions import ColumnNotFoundError
 
-from .config import PlainPredicateConfig, TaskExtractorConfig
+from .config import PlainPredicateConfig, TaskExtractorConfig, DerivedPredicateConfig
 from .types import (
     ANY_EVENT_COLUMN,
     END_OF_RECORD_KEY,
@@ -226,7 +226,9 @@ def direct_load_plain_predicates(
 
 
 def generate_plain_predicates_from_meds(
-    data_path: Path, predicates: dict[str, PlainPredicateConfig]
+    data_path: Path, predicates: dict[str, PlainPredicateConfig],
+    derived_predicates: dict[str ,DerivedPredicateConfig] | None = None,
+    static_variables: list[str] | None = None
 ) -> pl.DataFrame:
     """Generate plain predicate columns from a MEDS dataset.
 
@@ -278,13 +280,42 @@ def generate_plain_predicates_from_meds(
         logger.info(f"Added predicate column '{name}'.")
 
     # clean up predicates_df
-    logger.info("Cleaning up predicates dataframe...")
+    #logger.info("Cleaning up predicates dataframe...")
     predicate_cols = list(predicates.keys())
-    return (
-        data.select(["subject_id", "timestamp", *predicate_cols])
+    # return data
+    # return (
+    #     data.select(["subject_id", "timestamp", *predicate_cols])
+    #     .group_by(["subject_id", "timestamp"], maintain_order=True)
+    #     .agg(*(pl.col(c).sum().cast(PRED_CNT_TYPE).alias(c) for c in predicate_cols))
+    # )
+    # --- Derived predicates, row-level (before aggregation) ---
+
+    if derived_predicates:
+        logger.info("Generating derived predicate columns (row-level for MEDS)...")
+        # If any derived inputs include static vars, forward-fill them per subject
+        if static_variables:
+            data = data.with_columns(
+                [
+                    pl.col(sv).first().over("subject_id").alias(sv)
+                    for sv in static_variables if sv in data.columns
+                ]
+            )
+
+        for name, code in derived_predicates.items():
+            # Reuse the same boolean expression; it operates on row-level 0/1 columns
+            data = data.with_columns(code.eval_expr().cast(PRED_CNT_TYPE).alias(name))
+            logger.info(f"Added derived predicate column '{name}'.")
+            predicate_cols.append(name)
+
+    # --- Aggregate to (subject_id, timestamp) ---
+    logger.info("Cleaning up predicates dataframe...")
+    data_aggregated = (
+        data
+        .select(["subject_id", "timestamp", *predicate_cols])
         .group_by(["subject_id", "timestamp"], maintain_order=True)
         .agg(*(pl.col(c).sum().cast(PRED_CNT_TYPE).alias(c) for c in predicate_cols))
     )
+    return data_aggregated
 
 
 def process_esgpt_data(
@@ -703,7 +734,11 @@ def get_predicates_df(cfg: TaskExtractorConfig, data_config: DictConfig) -> pl.D
             ts_format = data_config.ts_format
             data = direct_load_plain_predicates(data_path, list(plain_predicates.keys()), ts_format)
         case "meds":
-            data = generate_plain_predicates_from_meds(data_path, plain_predicates)
+            static_variables = [pred for pred in cfg.plain_predicates if cfg.plain_predicates[pred].static]
+            data = generate_plain_predicates_from_meds(data_path, 
+                                                       plain_predicates,
+                                                       derived_predicates=cfg.derived_predicates,
+                                                       static_variables=static_variables)
         case "esgpt":
             data = generate_plain_predicates_from_esgpt(data_path, plain_predicates)
         case _:
@@ -712,23 +747,28 @@ def get_predicates_df(cfg: TaskExtractorConfig, data_config: DictConfig) -> pl.D
 
     data = data.sort(by=["subject_id", "timestamp"], nulls_last=False)
 
-    # derived predicates
+    # derived predicates for non-meds
     logger.info("Loaded plain predicates. Generating derived predicate columns...")
     static_variables = [pred for pred in cfg.plain_predicates if cfg.plain_predicates[pred].static]
-    for name, code in cfg.derived_predicates.items():
-        if any(x in static_variables for x in code.input_predicates):
-            data = data.with_columns(
-                [
-                    pl.col(static_var)
-                    .first()
-                    .over("subject_id")  # take the first value in each subject_id group and propagate it
-                    .alias(static_var)
-                    for static_var in static_variables
-                ]
-            )
-        data = data.with_columns(code.eval_expr().cast(PRED_CNT_TYPE).alias(name))
-        logger.info(f"Added predicate column '{name}'.")
-        predicate_cols.append(name)
+
+    if standard.lower() != "meds":
+        for name, code in cfg.derived_predicates.items():
+            if any(x in static_variables for x in code.input_predicates):
+                data = data.with_columns(
+                    [
+                        pl.col(static_var)
+                        .first()
+                        .over("subject_id")  # take the first value in each subject_id group and propagate it
+                        .alias(static_var)
+                        for static_var in static_variables
+                    ]
+                )
+            data = data.with_columns(code.eval_expr().cast(PRED_CNT_TYPE).alias(name))
+            logger.info(f"Added predicate column '{name}'.")
+            predicate_cols.append(name)
+    else:
+        # MEDS path already computed derived predicates row-level pre-aggregation.
+        predicate_cols +=list(cfg.derived_predicates.keys())
 
     # add special predicates:
     # a column of 1s representing any predicate
